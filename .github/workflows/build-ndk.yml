@@ -89,21 +89,26 @@ jobs:
         resolve_ndk: true
 
     # Fix beatsaber-hook 6.4.2 And64InlineHook ARM64 unsigned zero-extension (+4GB SIGSEGV) bug
-    # in __fix_loadlit and __fix_pcreladdr BEFORE compiling libsongcore.so.
+    # in __fix_loadlit (line 280), __fix_pcreladdr/op_adr (line 336), and __fix_pcreladdr/op_adrp (line 370).
     - name: Patch And64InlineHook (ARM64 sxtw sign-extension fix)
       run: |
         python3 - <<'PY'
+        import os
         path = "extern/includes/beatsaber-hook/shared/inline-hook/And64InlineHook.cpp"
         with open(path, "r", encoding="utf-8") as f:
             src = f.read()
         old = ">> (msb + lsb - 2u)) & ~3u)"
         new = ">> (msb + lsb - 2u)) & ~3)"
         cnt = src.count(old)
-        assert cnt == 2, f"Expected 2 occurrences of '{old}' in {path}, found {cnt}"
+        assert cnt == 3, f"Expected 3 occurrences of '{old}' in {path}, found {cnt}"
         src = src.replace(old, new)
+        if os.path.islink(path):
+            os.unlink(path)
+        else:
+            os.chmod(path, 0o644)
         with open(path, "w", encoding="utf-8") as f:
             f.write(src)
-        print(f"Patched {cnt} sites in {path} (& ~3u -> & ~3)")
+        print(f"Patched all {cnt} sites (loadlit, adr, adrp) in {path} (& ~3u -> & ~3)")
         PY
 
     - name: Build & Create Qmod
