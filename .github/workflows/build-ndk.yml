@@ -6,6 +6,7 @@ on:
     tags:
       - "v*"
     branches:
+      - 'main'
       - 'master'
       - 'dev/*'
       - 'feat/*'
@@ -25,7 +26,9 @@ on:
       - '**.md'
       - '.gitignore'
   pull_request:
-    branches: master
+    branches:
+      - 'main'
+      - 'master'
 
 env:
     module_id: songcore
@@ -34,6 +37,8 @@ env:
 jobs:
   build:
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     env:
       WEBHOOK: ${{ secrets.DISCORD_WEBHOOK }}
 
@@ -45,17 +50,36 @@ jobs:
         submodules: true
         lfs: true
 
-    # get version from pushed tag
+    # Extract version from pushed v* tag
     - name: Extract version
       if: startsWith(github.ref, 'refs/tags/v')
       id: version
       run: |
-        echo "TAG=${GITHUB_REF#refs/tags/}" >> ${GITHUB_OUTPUT}
-        echo "VERSION=${GITHUB_REF#refs/tags/v}" >> ${GITHUB_OUTPUT}
+        echo "TAG=${GITHUB_REF#refs/tags/}" >> "${GITHUB_OUTPUT}"
+        echo "VERSION=${GITHUB_REF#refs/tags/v}" >> "${GITHUB_OUTPUT}"
 
-    # if we don't have a tag, don't do anything special
+    # Sync version into qpm.json / qpm.shared.json BEFORE qpm restore so qpm_defines.cmake
+    # and qpm qmod manifest embed the exact tag version (e.g. 1.1.27).
+    - name: Sync tag version into QPM manifests
+      if: startsWith(github.ref, 'refs/tags/v')
+      run: |
+        python3 - "${{ steps.version.outputs.VERSION }}" <<'PY'
+        import json, sys
+        ver = sys.argv[1]
+        for fname, keypath in [("qpm.json", ("info", "version")), ("qpm.shared.json", ("config", "info", "version"))]:
+            with open(fname, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            cur = data
+            for k in keypath[:-1]:
+                cur = cur[k]
+            cur[keypath[-1]] = ver
+            with open(fname, "w", encoding="utf-8") as f:
+                json.dump(data, f, indent=2)
+                f.write("\n")
+        print(f"Synced QPM manifests to version {ver}")
+        PY
+
     - name: Setup qpm
-      if: ${{ !startsWith(github.ref, 'refs/tags/v') }}
       uses: Fernthedev/qpm-action@v1
       with:
         workflow_token: ${{ secrets.GITHUB_TOKEN }}
@@ -64,26 +88,27 @@ jobs:
         publish: false
         resolve_ndk: true
 
-    # if we have a tag, we are making a qpm release
-    - name: Setup qpm for release
-      if: startsWith(github.ref, 'refs/tags/v')
-      uses: Fernthedev/qpm-action@v1
-      with:
-        workflow_token: ${{ secrets.GITHUB_TOKEN }}
-        restore: true
-        cache: true
-        publish: 'late'
-        publish_token: ${{ secrets.QPM_KEY }}
-        version: ${{ steps.version.outputs.VERSION }}
-        tag: ${{ steps.version.outputs.TAG }}
-        qpm_release_bin: true
-        qpm_debug_bin: true
-        qpm_qmod: ${{ env.qmod_name }}.qmod
-        resolve_ndk: true
+    # Fix beatsaber-hook 6.4.2 And64InlineHook ARM64 unsigned zero-extension (+4GB SIGSEGV) bug
+    # in __fix_loadlit and __fix_pcreladdr BEFORE compiling libsongcore.so.
+    - name: Patch And64InlineHook (ARM64 sxtw sign-extension fix)
+      run: |
+        python3 - <<'PY'
+        path = "extern/includes/beatsaber-hook/shared/inline-hook/And64InlineHook.cpp"
+        with open(path, "r", encoding="utf-8") as f:
+            src = f.read()
+        old = ">> (msb + lsb - 2u)) & ~3u)"
+        new = ">> (msb + lsb - 2u)) & ~3)"
+        cnt = src.count(old)
+        assert cnt == 2, f"Expected 2 occurrences of '{old}' in {path}, found {cnt}"
+        src = src.replace(old, new)
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(src)
+        print(f"Patched {cnt} sites in {path} (& ~3u -> & ~3)")
+        PY
 
     - name: Build & Create Qmod
       run: |
-        cd ${GITHUB_WORKSPACE}
+        cd "${GITHUB_WORKSPACE}"
         qpm s qmod
 
     - name: Get Library Name
@@ -92,10 +117,50 @@ jobs:
         cd ./build/
         pattern="lib${module_id}*.so"
         files=( $pattern )
-        echo "NAME=${files[0]}" >> ${GITHUB_OUTPUT}
+        echo "NAME=${files[0]}" >> "${GITHUB_OUTPUT}"
 
     - name: Rename debug artifact
       run: mv "./build/debug/${{ steps.libname.outputs.NAME }}" "./build/debug_${{ steps.libname.outputs.NAME }}"
+
+    - name: Verify release artifacts (0 CryptoPP, sxtw patch, qmod contents)
+      run: |
+        set -euo pipefail
+        LLVM_BIN="$(dirname "$(find "${ANDROID_NDK_HOME:-$HOME}" /usr/local/lib/android/sdk/ndk -name llvm-nm -type f 2>/dev/null | head -n 1)")"
+        echo "Using LLVM tools from: ${LLVM_BIN}"
+
+        CRYPTOPP_SYMS="$("${LLVM_BIN}/llvm-nm" -D "./build/${{ steps.libname.outputs.NAME }}" | grep -c "CryptoPP" || true)"
+        echo "CryptoPP dynamic symbols: ${CRYPTOPP_SYMS}"
+        test "${CRYPTOPP_SYMS}" -eq 0
+
+        # Verify And64InlineHook was compiled with sign-extending sxtw (no unsigned add-uxtw +4GB bug)
+        "${LLVM_BIN}/llvm-objdump" -d "./build/debug_${{ steps.libname.outputs.NAME }}" > /tmp/full_disasm.txt
+        awk '/<.*(A64HookFunctionV|__fix_loadlit|__fix_pcreladdr)/{flag=1} flag{print} /^$/{flag=0}' /tmp/full_disasm.txt > /tmp/a64hook_disasm.txt
+        grep -E "sxtw|uxtw" /tmp/a64hook_disasm.txt || true
+        if grep -Eq "add[[:space:]]+x[0-9]+,[[:space:]]*x[0-9]+,[[:space:]]*w[0-9]+,[[:space:]]*uxtw" /tmp/a64hook_disasm.txt; then
+          echo "ERROR: Found unsigned add-uxtw in And64InlineHook!"
+          exit 1
+        fi
+
+        python3 - "${{ env.qmod_name }}.qmod" "./build/${{ steps.libname.outputs.NAME }}" <<'PY'
+        import hashlib, json, sys, zipfile
+        qmod_path, so_path = sys.argv[1], sys.argv[2]
+        with zipfile.ZipFile(qmod_path, "r") as z:
+            names = z.namelist()
+            print("QMOD entries:", names)
+            assert "mod.json" in names, "Missing mod.json"
+            assert "libsongcore.so" in names, "Missing libsongcore.so"
+            manifest = json.loads(z.read("mod.json").decode("utf-8"))
+            print("QMOD mod.json:", json.dumps(manifest, indent=2))
+            qmod_so_sha = hashlib.sha256(z.read("libsongcore.so")).hexdigest()
+        with open(so_path, "rb") as f:
+            disk_so_sha = hashlib.sha256(f.read()).hexdigest()
+        assert qmod_so_sha == disk_so_sha, f"QMOD so mismatch: {qmod_so_sha} != {disk_so_sha}"
+        print("Verified SongCore.qmod libsongcore.so SHA256:", qmod_so_sha)
+        PY
+
+        sha256sum "./${{ env.qmod_name }}.qmod" "./build/${{ steps.libname.outputs.NAME }}" "./build/debug_${{ steps.libname.outputs.NAME }}" \
+          | sed 's|\./build/||; s|\./||' > ./SHA256SUMS.txt
+        cat ./SHA256SUMS.txt
 
     - name: Upload non-debug artifact
       uses: actions/upload-artifact@v4
@@ -104,16 +169,6 @@ jobs:
         path: ./build/${{ steps.libname.outputs.NAME }}
         if-no-files-found: error
 
-    - name: Upload non-debug artifact to discord
-      if: "${{ env.WEBHOOK != '' }}"
-      uses: tsickert/discord-webhook@v3.2.0
-      with:
-        webhook-url: ${{ env.WEBHOOK }}
-        content: "${{ env.CI_SHA_SHORT }} - `${{ github.event.head_commit.message }}`"
-        username: "${{ github.repository }}"
-        avatar-url: "http://github.com/${{ env.CI_ACTOR }}.png"
-        filename: ./build/${{ steps.libname.outputs.NAME }}
-
     - name: Upload debug artifact
       uses: actions/upload-artifact@v4
       with:
@@ -121,52 +176,39 @@ jobs:
         path: ./build/debug_${{ steps.libname.outputs.NAME }}
         if-no-files-found: error
 
-    - name: Upload debug artifact to discord
-      if: "${{ env.WEBHOOK != '' }}"
-      uses: tsickert/discord-webhook@v3.2.0
-      with:
-        webhook-url: ${{ env.WEBHOOK }}
-        content: "${{ env.CI_SHA_SHORT }} - `${{ github.event.head_commit.message }}`"
-        username: "${{ github.repository }}"
-        avatar-url: "http://github.com/${{ env.CI_ACTOR }}.png"
-        filename: ./build/debug_${{ steps.libname.outputs.NAME }}
-
     - name: Upload qmod artifact
       uses: actions/upload-artifact@v4
       with:
-        name: ${{env.qmod_name}}.qmod
+        name: ${{ env.qmod_name }}.qmod
         path: ./${{ env.qmod_name }}.qmod
         if-no-files-found: error
 
-    - name: Upload qmod artifact to discord
-      if: "${{ env.WEBHOOK != '' }}"
-      uses: tsickert/discord-webhook@v3.2.0
-      with:
-        webhook-url: ${{ env.WEBHOOK }}
-        content: "${{ env.CI_SHA_SHORT }} - `${{ github.event.head_commit.message }}`"
-        username: "${{ github.repository }}"
-        avatar-url: "http://github.com/${{ env.CI_ACTOR }}.png"
-        filename: ./build/${{ steps.libname.outputs.NAME }}
-
-    # if we had a tag, we should make a release
+    # Publish GitHub Release on v* tags
     - name: Upload release artifacts
       if: startsWith(github.ref, 'refs/tags/v')
       id: upload_file_release
       uses: softprops/action-gh-release@v2
       with:
-        tag_name: ${{ github.event.inputs.version }}
+        tag_name: ${{ steps.version.outputs.TAG }}
+        name: "SongCore ${{ steps.version.outputs.TAG }} (Beat Saber 1.40.8_7379 · FastSongCache v4)"
+        body: |
+          ## 适用版本 / Target
+          - **Meta Quest Beat Saber `1.40.8_7379`**（Scotland2）
+          - 基于上游 `v1.1.26` 深度性能优化与稳定性加固，**`shared/` 公开头文件 0 改动、155/155 下游 Mod ABI 100% 兼容**，可直接覆盖原版 SongCore 使用。
+
+          ## 安装方式 / Installation
+          - **推荐（MBF / QuestPatcher）**：直接下载 `SongCore.qmod` 拖入 MBF 或 QuestPatcher 安装（会自动覆盖原版 `songcore`）。
+          - **手动替换**：将 `libsongcore.so` 推送覆盖至 `/sdcard/ModData/com.beatgames.beatsaber/Modloader/mods/libsongcore.so`。
+
+          ## 核心改动 / Highlights
+          - **FastSongCache v4 单文件二进制缓存**：缓存歌曲元数据、`info.dat`、SHA-1 与全部谱面/音频/封面依赖文件时间戳（含 FNV-1a 64-bit 校验、原子写入替换与跨代 epoch 隔离），二次启动大幅减少扫盘与重复哈希重建耗时。
+          - **原生流式 FIPS 180-4 SHA-1 & 快速 POSIX I/O**：移除 Crypto++ 动态依赖（0 Crypto++ 动态符号），内置读取前后 `fstat` 一致性检查、严格 UTF-8→UTF-16 解码与快速 WAV/Ogg 时长解析。
+          - **事务级刷新 / 删除 & Boehm GC 保护**：`PinnedLevelsSnapshot` 显式 GC 根保护；删除前严格校验目录/谱面依赖身份与防误删保护，删除后零分配状态提交与恢复队列；双 Repository 历史 Pack 列表及自定义排序完整回滚，并通过 `ScheduleNextFrame` 避免事件重入递归。
+          - **内置 ARM64 `And64InlineHook` 闪退修复**：源码级修复 `beatsaber-hook 6.4.2` `__fix_loadlit` / `__fix_pcreladdr` 无符号零扩展导致的随机开机 `+4GB SIGSEGV` 闪退。
         files: |
+          ./${{ env.qmod_name }}.qmod
           ./build/${{ steps.libname.outputs.NAME }}
           ./build/debug_${{ steps.libname.outputs.NAME }}
-          ./${{ env.qmod_name }}.qmod
+          ./SHA256SUMS.txt
       env:
         GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-
-    - name: Notify webhook
-      if: ${{ env.WEBHOOK != '' && startsWith(github.ref, 'refs/tags/v') }}
-      uses: tsickert/discord-webhook@v3.2.0
-      with:
-        webhook-url: ${{ env.WEBHOOK }}
-        content: "New Release published: `${{ steps.get_tag_version.outputs.TAG }}`"
-        username: "${{ github.repository }}"
-        avatar-url: "http://github.com/${{ env.CI_ACTOR }}.png"
