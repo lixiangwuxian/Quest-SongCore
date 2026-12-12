@@ -32,6 +32,7 @@ DECLARE_CLASS_CODEGEN_INTERFACES(SongCore::UI, DeleteLevelButton, System::Object
         DECLARE_INSTANCE_FIELD_PRIVATE(TMPro::TextMeshProUGUI*, _levelText);
 
         DECLARE_INSTANCE_FIELD_PRIVATE(SongLoader::CustomBeatmapLevel*, _lastSelectedCustomLevel);
+        DECLARE_INSTANCE_FIELD_PRIVATE(SongLoader::CustomBeatmapLevel*, _pendingDeleteLevel);
 
         DECLARE_OVERRIDE_METHOD_MATCH(void, Initialize, &Zenject::IInitializable::Initialize);
         DECLARE_OVERRIDE_METHOD_MATCH(void, Dispose, &System::IDisposable::Dispose);

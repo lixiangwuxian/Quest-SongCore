@@ -87,9 +87,20 @@ namespace SongCore::SongLoader {
         );
 
         level->_customLevelPath = customLevelPath;
-        level->_customLevelSaveDataV2 = saveDataV2;
-        level->_customBeatmapLevelSaveDataV4 = saveDataV4;
-        level->_beatmapLevelData = beatmapLevelData;
+        // Apply GC write barriers on private managed-pointer fields so incremental Boehm GC
+        // tracks these stores even though shared/CustomBeatmapLevel.hpp layout stays ABI-frozen.
+        il2cpp_functions::gc_wbarrier_set_field(
+            reinterpret_cast<Il2CppObject*>(level),
+            reinterpret_cast<void**>(&level->_customLevelSaveDataV2),
+            static_cast<void*>(saveDataV2));
+        il2cpp_functions::gc_wbarrier_set_field(
+            reinterpret_cast<Il2CppObject*>(level),
+            reinterpret_cast<void**>(&level->_customBeatmapLevelSaveDataV4),
+            static_cast<void*>(saveDataV4));
+        il2cpp_functions::gc_wbarrier_set_field(
+            reinterpret_cast<Il2CppObject*>(level),
+            reinterpret_cast<void**>(&level->_beatmapLevelData),
+            static_cast<void*>(beatmapLevelData));
 
         return level;
     }

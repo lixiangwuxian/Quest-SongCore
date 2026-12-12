@@ -2,6 +2,8 @@
 #include "paper2_scotland2/shared/utfcpp/source/utf8.h"
 #include "logging.hpp"
 #include <cctype>
+#include <cmath>
+#include <limits>
 #include <string>
 
 using namespace GlobalNamespace;
@@ -16,6 +18,54 @@ DEFINE_TYPE(SongCore::CustomJSONData, CustomBeatmapLevelSaveDataV4);
 DEFINE_TYPE(SongCore::CustomJSONData, CustomDifficultyBeatmapV4);
 
 namespace SongCore::CustomJSONData {
+
+	namespace {
+		bool TryReadUtf8String(ValueUTF16 const& val, std::string& out) {
+			if (!val.IsString()) return false;
+			auto const* ptr = val.GetString();
+			auto const len = val.GetStringLength();
+			if (ptr == nullptr || len == 0) {
+				out.clear();
+				return true;
+			}
+			try {
+				out = utf8::utf16to8(std::u16string_view(ptr, len));
+				return true;
+			} catch (...) {
+				// Gracefully replace any lone surrogate instead of throwing on song selection.
+				out.clear();
+				out.reserve(len);
+				for (rapidjson::SizeType i = 0; i < len; ++i) {
+					char16_t ch = ptr[i];
+					if (ch < 0x80) {
+						out.push_back(static_cast<char>(ch));
+					} else if (ch >= 0xD800 && ch <= 0xDFFF) {
+						out.append("\xEF\xBF\xBD");
+					} else {
+						try {
+							utf8::append(static_cast<uint32_t>(ch), std::back_inserter(out));
+						} catch (...) {
+							out.append("\xEF\xBF\xBD");
+						}
+					}
+				}
+				return true;
+			}
+		}
+
+		float SafeReadColorChannel(ValueUTF16 const& obj, char16_t const* key, float fallback) {
+			if (!obj.IsObject()) return fallback;
+			auto it = obj.FindMember(key);
+			if (it == obj.MemberEnd() || !it->value.IsNumber()) return fallback;
+			double d = it->value.GetDouble();
+			if (!std::isfinite(d) ||
+				d < static_cast<double>(std::numeric_limits<float>::lowest()) ||
+				d > static_cast<double>(std::numeric_limits<float>::max())) {
+				return fallback;
+			}
+			return static_cast<float>(d);
+		}
+	}
 
 	void CustomLevelInfoSaveDataV2::ctor(
 		StringW songName,
@@ -102,6 +152,10 @@ namespace SongCore::CustomJSONData {
 
 	bool CustomSaveDataInfo::ParseLevelDetails() {
 		if (_cachedLevelDetails.has_value()) return true;
+		if (!doc || !doc->IsObject()) {
+			ERROR("CustomSaveDataInfo doc is null or not a JSON object!");
+			return false;
+		}
 		BasicCustomLevelDetails levelDetails;
 
 		switch(saveDataVersion) {
@@ -110,13 +164,13 @@ namespace SongCore::CustomJSONData {
 				return false;
 			} break;
 			case SaveDataVersion::V3: {
-				if (!levelDetails.DeserializeV3(doc->GetObject())) {
+				if (!levelDetails.DeserializeV3(*doc)) {
 					ERROR("Failed to parse save data as v3 savedata");
 					return false;
 				}
 			} break;
 			case SaveDataVersion::V4: {
-				if (!levelDetails.DeserializeV4(doc->GetObject())) {
+				if (!levelDetails.DeserializeV4(*doc)) {
 					ERROR("Failed to parse save data as v4 savedata");
 					return false;
 				}
@@ -153,8 +207,8 @@ namespace SongCore::CustomJSONData {
 		return false;
 	}
 
-	static GlobalNamespace::BeatmapDifficulty ParseDiff(std::string_view diffName) {
-		static std::pair<std::string, GlobalNamespace::BeatmapDifficulty> diffNameToDiffMap[6] {
+	static std::optional<GlobalNamespace::BeatmapDifficulty> ParseDiff(std::string_view diffName) {
+		static std::pair<std::string_view, GlobalNamespace::BeatmapDifficulty> const diffNameToDiffMap[5] {
 			{ "Easy", GlobalNamespace::BeatmapDifficulty::Easy },
 			{ "Normal", GlobalNamespace::BeatmapDifficulty::Normal },
 			{ "Hard", GlobalNamespace::BeatmapDifficulty::Hard },
@@ -162,29 +216,34 @@ namespace SongCore::CustomJSONData {
 			{ "ExpertPlus", GlobalNamespace::BeatmapDifficulty::ExpertPlus },
 		};
 
-		for (auto& [name, diff] : diffNameToDiffMap) {
+		for (auto const& [name, diff] : diffNameToDiffMap) {
 			if (name == diffName) {
 				return diff;
 			}
 		}
 
-		return GlobalNamespace::BeatmapDifficulty::Easy;
+		return std::nullopt;
 	}
 
 	static void ParseContributorArrayInto(ValueUTF16 const& customData, CustomSaveDataInfo::SaveDataVersion version, std::vector<CustomSaveDataInfo::BasicCustomLevelDetails::Contributor>& out) {
+		if (!customData.IsObject()) return;
 		switch (version) {
 			case CustomSaveDataInfo::SaveDataVersion::V3: {
 				auto arrayItr = customData.FindMember(u"_contributors");
 				if (arrayItr == customData.MemberEnd() || !arrayItr->value.IsArray()) return;
-				for (auto& value : arrayItr->value.GetArray()) {
-					out.emplace_back().DeserializeV3(value);
+				for (auto const& value : arrayItr->value.GetArray()) {
+					if (!value.IsObject()) continue;
+					CustomSaveDataInfo::BasicCustomLevelDetails::Contributor c;
+					if (c.DeserializeV3(value)) out.push_back(std::move(c));
 				}
 			} break;
 			case CustomSaveDataInfo::SaveDataVersion::V4: {
 				auto arrayItr = customData.FindMember(u"contributors");
 				if (arrayItr == customData.MemberEnd() || !arrayItr->value.IsArray()) return;
-				for (auto& value : arrayItr->value.GetArray()) {
-					out.emplace_back().DeserializeV4(value);
+				for (auto const& value : arrayItr->value.GetArray()) {
+					if (!value.IsObject()) continue;
+					CustomSaveDataInfo::BasicCustomLevelDetails::Contributor c;
+					if (c.DeserializeV4(value)) out.push_back(std::move(c));
 				}
 			} break;
 			case CustomSaveDataInfo::SaveDataVersion::Unknown: {} break;
@@ -197,13 +256,18 @@ namespace SongCore::CustomJSONData {
 	}
 
 	bool CustomSaveDataInfo::BasicCustomLevelDetails::DeserializeV3(ValueUTF16 const& value) {
+		if (!value.IsObject()) return false;
 		auto memberEnd = value.MemberEnd();
 		bool foundEverything = true;
 		auto difficultyBeatmapSetsItr = value.FindMember(u"_difficultyBeatmapSets");
 		if (difficultyBeatmapSetsItr != memberEnd && difficultyBeatmapSetsItr->value.IsArray()) {
-			// check each set
-			for (auto& set : difficultyBeatmapSetsItr->value.GetArray()) {
-				auto characteristicName = utf8::utf16to8(set[u"_beatmapCharacteristicName"].Get<std::u16string>());
+			for (auto const& set : difficultyBeatmapSetsItr->value.GetArray()) {
+				if (!set.IsObject()) continue;
+				auto charIt = set.FindMember(u"_beatmapCharacteristicName");
+				std::string characteristicName;
+				if (charIt == set.MemberEnd() || !TryReadUtf8String(charIt->value, characteristicName)) {
+					continue;
+				}
 				auto& diffSet = characteristicNameToBeatmapDetailsSet[characteristicName];
 				diffSet.characteristicName = characteristicName;
 				diffSet.DeserializeV3(set);
@@ -221,20 +285,37 @@ namespace SongCore::CustomJSONData {
 	}
 
 	bool CustomSaveDataInfo::BasicCustomLevelDetails::DeserializeV4(ValueUTF16 const& value) {
+		if (!value.IsObject()) return false;
 		auto memberEnd = value.MemberEnd();
 		bool foundEverything = true;
 		auto difficultyBeatmapsItr = value.FindMember(u"difficultyBeatmaps");
 		if (difficultyBeatmapsItr != memberEnd && difficultyBeatmapsItr->value.IsArray()) {
-			// check each set
-			for (auto& beatmap : difficultyBeatmapsItr->value.GetArray()) {
-				auto characteristicName = utf8::utf16to8(beatmap[u"characteristic"].Get<std::u16string>());
-				auto difficultyName = utf8::utf16to8(beatmap[u"difficulty"].Get<std::u16string>());
-				auto difficulty = ParseDiff(difficultyName);
+			for (auto const& beatmap : difficultyBeatmapsItr->value.GetArray()) {
+				if (!beatmap.IsObject()) continue;
+				auto charIt = beatmap.FindMember(u"characteristic");
+				auto diffIt = beatmap.FindMember(u"difficulty");
+				std::string characteristicName;
+				std::string difficultyName;
+				if (charIt == beatmap.MemberEnd() || !TryReadUtf8String(charIt->value, characteristicName) ||
+					diffIt == beatmap.MemberEnd() || !TryReadUtf8String(diffIt->value, difficultyName)) {
+					continue;
+				}
+				auto difficultyOpt = ParseDiff(difficultyName);
+				if (!difficultyOpt.has_value()) {
+					continue;
+				}
+				auto difficulty = *difficultyOpt;
 
 				auto& characteristic = characteristicNameToBeatmapDetailsSet[characteristicName];
 				characteristic.characteristicName = characteristicName;
-				auto& diff = characteristic.difficultyToDifficultyBeatmapDetails[difficulty];
+				auto [diffEntry, inserted] = characteristic.difficultyToDifficultyBeatmapDetails.try_emplace(difficulty);
+				if (!inserted) {
+					// First-wins matches LevelLoader duplicate-difficulty semantics.
+					continue;
+				}
+				auto& diff = diffEntry->second;
 				diff.characteristicName = characteristicName;
+				diff.difficulty = difficulty;
 				diff.DeserializeV4(beatmap);
 			}
 		} else {
@@ -247,9 +328,15 @@ namespace SongCore::CustomJSONData {
 
 			auto characteristicDataItr = customDataItr->value.FindMember(u"characteristicData");
 			if (characteristicDataItr != customDataItr->value.MemberEnd() && characteristicDataItr->value.IsArray()) {
-				for (auto& data : characteristicDataItr->value.GetArray()) {
-					auto characteristicName = utf8::utf16to8(data[u"characteristic"].Get<std::u16string>());
+				for (auto const& data : characteristicDataItr->value.GetArray()) {
+					if (!data.IsObject()) continue;
+					auto charIt = data.FindMember(u"characteristic");
+					std::string characteristicName;
+					if (charIt == data.MemberEnd() || !TryReadUtf8String(charIt->value, characteristicName)) {
+						continue;
+					}
 					auto& characteristic = characteristicNameToBeatmapDetailsSet[characteristicName];
+					characteristic.characteristicName = characteristicName;
 					characteristic.DeserializeV4(data);
 				}
 			}
@@ -263,25 +350,33 @@ namespace SongCore::CustomJSONData {
 	}
 
 	bool CustomSaveDataInfo::BasicCustomLevelDetails::Contributor::DeserializeV3(ValueUTF16 const& value) {
+		if (!value.IsObject()) return false;
 		auto memberEnd = value.MemberEnd();
 		auto nameItr = value.FindMember(u"_name");
-		if (nameItr != memberEnd) name = utf8::utf16to8(nameItr->value.Get<std::u16string>());
+		if (nameItr != memberEnd) TryReadUtf8String(nameItr->value, name);
 		auto roleItr = value.FindMember(u"_role");
-		if (roleItr != memberEnd) role = utf8::utf16to8(roleItr->value.Get<std::u16string>());
+		if (roleItr != memberEnd) TryReadUtf8String(roleItr->value, role);
 		auto iconPathItr = value.FindMember(u"_iconPath");
-		if (iconPathItr != memberEnd) iconPath = utf8::utf16to8(iconPathItr->value.Get<std::u16string>());
+		if (iconPathItr != memberEnd) {
+			std::string tmp;
+			if (TryReadUtf8String(iconPathItr->value, tmp)) iconPath = std::move(tmp);
+		}
 
 		return true;
 	}
 
 	bool CustomSaveDataInfo::BasicCustomLevelDetails::Contributor::DeserializeV4(ValueUTF16 const& value) {
+		if (!value.IsObject()) return false;
 		auto memberEnd = value.MemberEnd();
 		auto nameItr = value.FindMember(u"name");
-		if (nameItr != memberEnd) name = utf8::utf16to8(nameItr->value.Get<std::u16string>());
+		if (nameItr != memberEnd) TryReadUtf8String(nameItr->value, name);
 		auto roleItr = value.FindMember(u"role");
-		if (roleItr != memberEnd) role = utf8::utf16to8(roleItr->value.Get<std::u16string>());
+		if (roleItr != memberEnd) TryReadUtf8String(roleItr->value, role);
 		auto iconPathItr = value.FindMember(u"iconPath");
-		if (iconPathItr != memberEnd) iconPath = utf8::utf16to8(iconPathItr->value.Get<std::u16string>());
+		if (iconPathItr != memberEnd) {
+			std::string tmp;
+			if (TryReadUtf8String(iconPathItr->value, tmp)) iconPath = std::move(tmp);
+		}
 
 		return true;
 	}
@@ -307,28 +402,44 @@ namespace SongCore::CustomJSONData {
 	}
 
 	bool CustomSaveDataInfo::BasicCustomDifficultyBeatmapDetailsSet::DeserializeV3(ValueUTF16 const& value) {
+		if (!value.IsObject()) return false;
 		auto memberEnd = value.MemberEnd();
 		auto customDataItr = value.FindMember(u"_customData");
 		if (customDataItr != memberEnd && customDataItr->value.IsObject()) {
-			auto& customData = customDataItr->value;
-			auto memberEnd = customData.MemberEnd();
+			auto const& customData = customDataItr->value;
+			auto cdEnd = customData.MemberEnd();
 
 			auto characteristicLabelItr = customData.FindMember(u"_characteristicLabel");
-			if (characteristicLabelItr != memberEnd) characteristicLabel = utf8::utf16to8(characteristicLabelItr->value.Get<std::u16string>());
+			if (characteristicLabelItr != cdEnd) {
+				std::string tmp;
+				if (TryReadUtf8String(characteristicLabelItr->value, tmp)) characteristicLabel = std::move(tmp);
+			}
 
 			auto characteristicIconImageFileNameItr = customData.FindMember(u"_characteristicIconImageFilename");
-			if (characteristicIconImageFileNameItr != memberEnd) characteristicIconImageFileName = utf8::utf16to8(characteristicIconImageFileNameItr->value.Get<std::u16string>());
+			if (characteristicIconImageFileNameItr != cdEnd) {
+				std::string tmp;
+				if (TryReadUtf8String(characteristicIconImageFileNameItr->value, tmp)) characteristicIconImageFileName = std::move(tmp);
+			}
 		}
 
 		auto difficultyBeatmapsItr = value.FindMember(u"_difficultyBeatmaps");
 		if (difficultyBeatmapsItr == memberEnd || !difficultyBeatmapsItr->value.IsArray()) return false;
 
-		// check each beatmap
-		for (auto& beatmap : difficultyBeatmapsItr->value.GetArray()) {
-			auto diffName = utf8::utf16to8(beatmap[u"_difficulty"].Get<std::u16string>());
-			GlobalNamespace::BeatmapDifficulty diff = ParseDiff(diffName);
+		for (auto const& beatmap : difficultyBeatmapsItr->value.GetArray()) {
+			if (!beatmap.IsObject()) continue;
+			auto diffIt = beatmap.FindMember(u"_difficulty");
+			std::string diffName;
+			if (diffIt == beatmap.MemberEnd() || !TryReadUtf8String(diffIt->value, diffName)) continue;
+			auto diffOpt = ParseDiff(diffName);
+			if (!diffOpt.has_value()) continue;
+			GlobalNamespace::BeatmapDifficulty diff = *diffOpt;
 
-			auto& diffData = difficultyToDifficultyBeatmapDetails[diff];
+			auto [diffEntry, inserted] = difficultyToDifficultyBeatmapDetails.try_emplace(diff);
+			if (!inserted) {
+				// First-wins matches LevelLoader duplicate-difficulty semantics.
+				continue;
+			}
+			auto& diffData = diffEntry->second;
 			diffData.characteristicName = characteristicName;
 			diffData.difficulty = diff;
 			diffData.DeserializeV3(beatmap);
@@ -338,22 +449,33 @@ namespace SongCore::CustomJSONData {
 	}
 
 	bool CustomSaveDataInfo::BasicCustomDifficultyBeatmapDetailsSet::DeserializeV4(ValueUTF16 const& value) {
+		if (!value.IsObject()) return false;
 		auto memberEnd = value.MemberEnd();
 
 		auto characteristicLabelItr = value.FindMember(u"label");
-		if (characteristicLabelItr != memberEnd) characteristicLabel = utf8::utf16to8(characteristicLabelItr->value.Get<std::u16string>());
+		if (characteristicLabelItr != memberEnd) {
+			std::string tmp;
+			if (TryReadUtf8String(characteristicLabelItr->value, tmp)) characteristicLabel = std::move(tmp);
+		}
 
 		auto iconPathItr = value.FindMember(u"iconPath");
-		if (iconPathItr != memberEnd) characteristicIconImageFileName = utf8::utf16to8(iconPathItr->value.Get<std::u16string>());
+		if (iconPathItr != memberEnd) {
+			std::string tmp;
+			if (TryReadUtf8String(iconPathItr->value, tmp)) characteristicIconImageFileName = std::move(tmp);
+		}
 
 		return true;
 	}
 
 	static void ParseSimpleStringArrayInto(ValueUTF16 const& customData, std::u16string_view valueName, std::vector<std::string>& out) {
+		if (!customData.IsObject()) return;
 		auto arrayItr = customData.FindMember(valueName.data());
 		if (arrayItr == customData.MemberEnd() || !arrayItr->value.IsArray()) return;
-		for (auto& value : arrayItr->value.GetArray()) {
-			out.emplace_back(utf8::utf16to8(value.Get<std::u16string>()));
+		for (auto const& value : arrayItr->value.GetArray()) {
+			std::string s;
+			if (TryReadUtf8String(value, s)) {
+				out.emplace_back(std::move(s));
+			}
 		}
 	}
 
@@ -363,22 +485,33 @@ namespace SongCore::CustomJSONData {
 	}
 
 	bool CustomSaveDataInfo::BasicCustomDifficultyBeatmapDetails::DeserializeV3(ValueUTF16 const& value) {
+		if (!value.IsObject()) return false;
 		auto customDataItr = value.FindMember(u"_customData");
-		if (customDataItr == value.MemberEnd()) return false;
-		auto& customData = customDataItr->value;
+		if (customDataItr == value.MemberEnd() || !customDataItr->value.IsObject()) return false;
+		auto const& customData = customDataItr->value;
 		auto memberEnd = customData.MemberEnd();
 
 		auto difficultyLabelItr = customData.FindMember(u"_difficultyLabel");
-		if (difficultyLabelItr != memberEnd) customDiffLabel = utf8::utf16to8(difficultyLabelItr->value.Get<std::u16string>());
+		if (difficultyLabelItr != memberEnd) {
+			std::string tmp;
+			if (TryReadUtf8String(difficultyLabelItr->value, tmp)) customDiffLabel = std::move(tmp);
+		}
 
 		auto environmentTypeItr = customData.FindMember(u"_environmentType");
-		if (environmentTypeItr != memberEnd) environmentType = utf8::utf16to8(environmentTypeItr->value.Get<std::u16string>());
+		if (environmentTypeItr != memberEnd) {
+			std::string tmp;
+			if (TryReadUtf8String(environmentTypeItr->value, tmp)) environmentType = std::move(tmp);
+		}
 
 		auto showRotationNoteSpawnLinesItr = customData.FindMember(u"_showRotationNoteSpawnLines");
-		if (showRotationNoteSpawnLinesItr != memberEnd) showRotationNoteSpawnLines = showRotationNoteSpawnLinesItr->value.GetBool();
+		if (showRotationNoteSpawnLinesItr != memberEnd && showRotationNoteSpawnLinesItr->value.IsBool()) {
+			showRotationNoteSpawnLines = showRotationNoteSpawnLinesItr->value.GetBool();
+		}
 
 		auto oneSaberItr = customData.FindMember(u"_oneSaber");
-		if (oneSaberItr != memberEnd) oneSaber = oneSaberItr->value.GetBool();
+		if (oneSaberItr != memberEnd && oneSaberItr->value.IsBool()) {
+			oneSaber = oneSaberItr->value.GetBool();
+		}
 
 		ParseSimpleStringArrayInto(customData, u"_requirements", requirements);
 		ParseSimpleStringArrayInto(customData, u"_suggestions", suggestions);
@@ -386,29 +519,39 @@ namespace SongCore::CustomJSONData {
 		ParseSimpleStringArrayInto(customData, u"_information", information);
 
 		CustomColors customColors;
-		// if any custom colors are deserialized, set the value
 		if (customColors.DeserializeV3(customData)) this->customColors = std::move(customColors);
 
 		return true;
 	}
 
 	bool CustomSaveDataInfo::BasicCustomDifficultyBeatmapDetails::DeserializeV4(ValueUTF16 const& value) {
+		if (!value.IsObject()) return false;
 		auto customDataItr = value.FindMember(u"customData");
-		if (customDataItr == value.MemberEnd()) return false;
-		auto& customData = customDataItr->value;
+		if (customDataItr == value.MemberEnd() || !customDataItr->value.IsObject()) return false;
+		auto const& customData = customDataItr->value;
 		auto memberEnd = customData.MemberEnd();
 
 		auto difficultyLabelItr = customData.FindMember(u"difficultyLabel");
-		if (difficultyLabelItr != memberEnd) customDiffLabel = utf8::utf16to8(difficultyLabelItr->value.Get<std::u16string>());
+		if (difficultyLabelItr != memberEnd) {
+			std::string tmp;
+			if (TryReadUtf8String(difficultyLabelItr->value, tmp)) customDiffLabel = std::move(tmp);
+		}
 
 		auto environmentTypeItr = customData.FindMember(u"environmentType");
-		if (environmentTypeItr != memberEnd) environmentType = utf8::utf16to8(environmentTypeItr->value.Get<std::u16string>());
+		if (environmentTypeItr != memberEnd) {
+			std::string tmp;
+			if (TryReadUtf8String(environmentTypeItr->value, tmp)) environmentType = std::move(tmp);
+		}
 
 		auto showRotationNoteSpawnLinesItr = customData.FindMember(u"showRotationNoteSpawnLines");
-		if (showRotationNoteSpawnLinesItr != memberEnd) showRotationNoteSpawnLines = showRotationNoteSpawnLinesItr->value.GetBool();
+		if (showRotationNoteSpawnLinesItr != memberEnd && showRotationNoteSpawnLinesItr->value.IsBool()) {
+			showRotationNoteSpawnLines = showRotationNoteSpawnLinesItr->value.GetBool();
+		}
 
 		auto oneSaberItr = customData.FindMember(u"oneSaber");
-		if (oneSaberItr != memberEnd) oneSaber = oneSaberItr->value.GetBool();
+		if (oneSaberItr != memberEnd && oneSaberItr->value.IsBool()) {
+			oneSaber = oneSaberItr->value.GetBool();
+		}
 
 		ParseSimpleStringArrayInto(customData, u"requirements", requirements);
 		ParseSimpleStringArrayInto(customData, u"suggestions", suggestions);
@@ -416,25 +559,18 @@ namespace SongCore::CustomJSONData {
 		ParseSimpleStringArrayInto(customData, u"information", information);
 
 		CustomColors customColors;
-		// if any custom colors are deserialized, set the value
 		if (customColors.DeserializeV4(customData)) this->customColors = std::move(customColors);
 
 		return true;
 	}
 
 	static UnityEngine::Color DeserializeColor(ValueUTF16 const& value) {
-		auto memberEnd = value.MemberEnd();
-		float r = 1.0f, g = 1.0f, b = 1.0f, a = 1.0f;
-		auto rItr = value.FindMember(u"r");
-		if (rItr != memberEnd && rItr->value.IsNumber()) r = rItr->value.GetFloat();
-		auto gItr = value.FindMember(u"g");
-		if (gItr != memberEnd && gItr->value.IsNumber()) g = gItr->value.GetFloat();
-		auto bItr = value.FindMember(u"b");
-		if (bItr != memberEnd && bItr->value.IsNumber()) b = bItr->value.GetFloat();
-		auto aItr = value.FindMember(u"a");
-		if (aItr != memberEnd && aItr->value.IsNumber()) a = aItr->value.GetFloat();
-
-		return {r, g, b, a};
+		return {
+			SafeReadColorChannel(value, u"r", 1.0f),
+			SafeReadColorChannel(value, u"g", 1.0f),
+			SafeReadColorChannel(value, u"b", 1.0f),
+			SafeReadColorChannel(value, u"a", 1.0f)
+		};
 	}
 
 	#define DESERIALIZE_OPT_COLOR(prefix, color_) do {					\
@@ -450,6 +586,7 @@ namespace SongCore::CustomJSONData {
 	}
 
     bool CustomSaveDataInfo::BasicCustomDifficultyBeatmapDetails::CustomColors::DeserializeV3(ValueUTF16 const& value) {
+		if (!value.IsObject()) return false;
 		auto memberEnd = value.MemberEnd();
 		bool foundAnything = false;
 		DESERIALIZE_OPT_COLOR(u"_", colorLeft);
@@ -466,6 +603,7 @@ namespace SongCore::CustomJSONData {
 	}
 
     bool CustomSaveDataInfo::BasicCustomDifficultyBeatmapDetails::CustomColors::DeserializeV4(ValueUTF16 const& value) {
+		if (!value.IsObject()) return false;
 		auto memberEnd = value.MemberEnd();
 		bool foundAnything = false;
 		DESERIALIZE_OPT_COLOR(u"", colorLeft);

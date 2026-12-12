@@ -27,7 +27,8 @@ namespace SongCore::SongLoader {
         _runtimeSongLoader->SongsWillRefresh += {&NavigationControllerUpdater::SongsWillRefresh, this};
         _runtimeSongLoader->SongsLoaded += {&NavigationControllerUpdater::SongsLoaded, this};
         if (_runtimeSongLoader->AreSongsLoaded) {
-            SongsLoaded(_runtimeSongLoader->AllLevels);
+            // SongsLoaded does not inspect the span; pass empty span to avoid unsynchronized reads of _allLoadedLevels.
+            SongsLoaded(std::span<SongLoader::CustomBeatmapLevel* const>{});
         }
     }
 

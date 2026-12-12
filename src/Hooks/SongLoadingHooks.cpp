@@ -1,4 +1,5 @@
 #include "SongLoader/RuntimeSongLoader.hpp"
+#include "SongLoader/RuntimeSongLoaderInternal.hpp"
 #include "hooking.hpp"
 #include "logging.hpp"
 #include "tasks.hpp"
@@ -98,9 +99,21 @@ MAKE_AUTO_HOOK_ORIG_MATCH(BeatmapLevelsModel_ReloadCustomLevelPackCollectionAsyn
     // levels weren't loaded or we are refreshing right now, so make the user wait
     return SongCore::StartTask<GlobalNamespace::BeatmapLevelsRepository*>([](SongCore::CancellationToken cancelToken) -> GlobalNamespace::BeatmapLevelsRepository* {
         using namespace std::chrono_literals;
-        auto loader = SongCore::SongLoader::RuntimeSongLoader::get_instance();
-        while (loader->AreSongsRefreshing && !cancelToken.IsCancellationRequested) std::this_thread::sleep_for(100ms);
-        return loader->CustomBeatmapLevelsRepository;
+        while (!cancelToken.IsCancellationRequested) {
+            auto loaderPin = SongCore::SongLoader::Internal::GetActiveLoaderPinned();
+            auto* loader = (loaderPin && static_cast<bool>(*loaderPin)) ? loaderPin->ptr() : nullptr;
+            if (!loader || !loader->AreSongsRefreshing) {
+                return (loader && loader->AreSongsLoaded)
+                    ? static_cast<GlobalNamespace::BeatmapLevelsRepository*>(loader->CustomBeatmapLevelsRepository)
+                    : nullptr;
+            }
+            std::this_thread::sleep_for(100ms);
+        }
+        auto loaderPin = SongCore::SongLoader::Internal::GetActiveLoaderPinned();
+        auto* loader = (loaderPin && static_cast<bool>(*loaderPin)) ? loaderPin->ptr() : nullptr;
+        return (loader && loader->AreSongsLoaded)
+            ? static_cast<GlobalNamespace::BeatmapLevelsRepository*>(loader->CustomBeatmapLevelsRepository)
+            : nullptr;
     }, std::forward<SongCore::CancellationToken>(cancellationToken));
 }
 
@@ -151,14 +164,28 @@ MAKE_AUTO_HOOK_ORIG_MATCH(FileHelpers_GetEscapedURLForFilePath, &FileHelpers::Ge
 // TODO: rip out this level data loading from the SongLoader/LevelLoader.cpp and implement it async here to improve level loading speed and not do redundant things here
 MAKE_AUTO_HOOK_ORIG_MATCH(BeatmapLevelsModel_LoadBeatmapLevelDataAsync, &BeatmapLevelsModel::LoadBeatmapLevelDataAsync, Task_1<LoadBeatmapLevelDataResult>*, BeatmapLevelsModel* self, StringW levelID, GlobalNamespace::BeatmapLevelDataVersion beatmapLevelDataVersion, CancellationToken token) {
     if (levelID.starts_with(u"custom_level_")) {
-        return SongCore::StartTask<LoadBeatmapLevelDataResult>([=](SongCore::CancellationToken token){
-            static auto Error = LoadBeatmapLevelDataResult(true, nullptr);
-            auto level = SongCore::API::Loading::GetLevelByLevelID(static_cast<std::string>(levelID));
-            if (!level || token.IsCancellationRequested) return Error;
-            auto data = level->beatmapLevelData;
-            if (!data) return Error;
-            return LoadBeatmapLevelDataResult::Success(data);
-        }, std::forward<SongCore::CancellationToken>(token));
+        auto task = Task_1<LoadBeatmapLevelDataResult>::New_ctor();
+        auto taskPin = std::make_shared<SafePtr<Task_1<LoadBeatmapLevelDataResult>>>(task);
+        std::string levelIdStr = static_cast<std::string>(levelID);
+        il2cpp_utils::il2cpp_aware_thread([taskPin = std::move(taskPin), levelIdStr = std::move(levelIdStr), token]() mutable {
+            if (token.IsCancellationRequested) {
+                taskPin->ptr()->TrySetCanceled(token);
+                return;
+            }
+            // Hold PinnedLevelsSnapshot GC root continuously across TrySetResult so
+            // IBeatmapLevelData* is never left unrooted during async handoff.
+            auto pinned = SongCore::SongLoader::Internal::GetBeatmapLevelDataPinnedByLevelID(levelIdStr);
+            if (token.IsCancellationRequested) {
+                taskPin->ptr()->TrySetCanceled(token);
+                return;
+            }
+            if (!pinned.data) {
+                taskPin->ptr()->TrySetResult(LoadBeatmapLevelDataResult(true, nullptr));
+                return;
+            }
+            taskPin->ptr()->TrySetResult(LoadBeatmapLevelDataResult::Success(pinned.data));
+        }).detach();
+        return task;
     }
 
     return BeatmapLevelsModel_LoadBeatmapLevelDataAsync(self, levelID, beatmapLevelDataVersion, token);
@@ -168,10 +195,10 @@ MAKE_AUTO_HOOK_ORIG_MATCH(BeatmapLevelsModel_LoadBeatmapLevelDataAsync, &Beatmap
 // TODO: rip out this level data loading from the SongLoader/LevelLoader.cpp and implement it async here to improve level loading speed and not do redundant things here
 MAKE_AUTO_HOOK_ORIG_MATCH(BeatmapLevelsModel_CheckBeatmapLevelDataExistsAsync, &BeatmapLevelsModel::CheckBeatmapLevelDataExistsAsync, Task_1<bool>*, BeatmapLevelsModel* self, StringW levelID, GlobalNamespace::BeatmapLevelDataVersion beatmapLevelDataVersion, CancellationToken token) {
     if (levelID.starts_with(u"custom_level_")) {
-        return SongCore::StartTask<bool>([=](SongCore::CancellationToken token){
-            auto level = SongCore::API::Loading::GetLevelByLevelID(static_cast<std::string>(levelID));
-            if (!level) return false;
-            return level->beatmapLevelData != nullptr;
+        std::string levelIdStr = static_cast<std::string>(levelID);
+        return SongCore::StartTask<bool>([levelIdStr = std::move(levelIdStr)](SongCore::CancellationToken token){
+            if (token.IsCancellationRequested) return false;
+            return SongCore::SongLoader::Internal::GetBeatmapLevelDataByLevelID(levelIdStr) != nullptr;
         }, std::forward<SongCore::CancellationToken>(token));
     }
 
@@ -194,8 +221,14 @@ MAKE_AUTO_HOOK_MATCH(BeatmapLevelPack_CreateLevelPackForFiltering, &BeatmapLevel
     std::set<BeatmapLevel*> levelSet;
     for (auto level : beatmapLevels) levelSet.insert(level);
 
-    ArrayW<BeatmapLevel*> uniqueLevels(levelSet.size());
-    for (auto idx = 0; auto level : levelSet) uniqueLevels[idx++] = level;
+    ArrayW<BeatmapLevel*> uniqueLevels(il2cpp_array_size_t(levelSet.size()));
+    for (size_t idx = 0; auto level : levelSet) {
+        il2cpp_functions::gc_wbarrier_set_field(
+            reinterpret_cast<Il2CppObject*>(uniqueLevels.convert()),
+            reinterpret_cast<void**>(&uniqueLevels[idx]),
+            static_cast<void*>(level));
+        ++idx;
+    }
     INFO("Filtered levels for uniqueness, had an array of size {}, now {}", beatmapLevels.size(), uniqueLevels.size());
 
     return BeatmapLevelPack_CreateLevelPackForFiltering(uniqueLevels);

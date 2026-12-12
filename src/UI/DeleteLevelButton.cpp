@@ -52,6 +52,7 @@ namespace SongCore::UI {
 
     void DeleteLevelButton::Dispose() {
         _levelSelect->LevelWasSelected -= {&DeleteLevelButton::LevelWasSelected, this};
+        _pendingDeleteLevel = nullptr;
     }
 
     void DeleteLevelButton::Tick() {
@@ -71,13 +72,19 @@ namespace SongCore::UI {
         if (!_lastSelectedCustomLevel) return;
         // we're still waiting for a delete to finish up
         if (_songDeleteFuture.valid()) return;
-        _levelText->text = _lastSelectedCustomLevel->songName;
+        // Bind the exact level confirmed in the modal so selection changes while the modal
+        // is open can never redirect CommitDelete() to a different song.
+        _pendingDeleteLevel = _lastSelectedCustomLevel;
+        _levelText->text = _pendingDeleteLevel->songName;
         _deleteModal->Show();
     }
 
     void DeleteLevelButton::CommitDelete() {
-        _songDeleteFuture = _runtimeSongLoader->DeleteSong(_lastSelectedCustomLevel);
+        auto* target = _pendingDeleteLevel;
+        _pendingDeleteLevel = nullptr;
         _deleteModal->Hide();
+        if (!target) return;
+        _songDeleteFuture = _runtimeSongLoader->DeleteSong(target);
         _progressBar->ShowMessage("Deleting level!", 5);
     }
 

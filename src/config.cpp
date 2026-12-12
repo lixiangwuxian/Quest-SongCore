@@ -2,9 +2,30 @@
 #include "logging.hpp"
 #include "beatsaber-hook/shared/config/config-utils.hpp"
 #include "beatsaber-hook/shared/config/rapidjson-utils.hpp"
+#include <mutex>
 #include <string>
 
 Config config;
+
+namespace {
+    // Lock hierarchy: s_configFileMutex -> s_configPathsMutex (never reversed).
+    std::mutex s_configFileMutex;
+    std::mutex s_configPathsMutex;
+}
+
+std::mutex& GetConfigPathsMutex() {
+    return s_configPathsMutex;
+}
+
+std::vector<std::filesystem::path> SnapshotRootCustomLevelPaths() {
+    std::lock_guard<std::mutex> lock(s_configPathsMutex);
+    return config.RootCustomLevelPaths;
+}
+
+std::vector<std::filesystem::path> SnapshotRootCustomWIPLevelPaths() {
+    std::lock_guard<std::mutex> lock(s_configPathsMutex);
+    return config.RootCustomWIPLevelPaths;
+}
 
 Configuration& get_config() {
     static Configuration config({MOD_ID, VERSION, 0});
@@ -12,9 +33,18 @@ Configuration& get_config() {
     return config;
 }
 
-#define SET(name) doc.AddMember(#name, config.name, allocator)
+#define SET(name) doc.AddMember(#name, config.name.load(std::memory_order_relaxed), allocator)
 
 void SaveConfig() {
+    std::lock_guard<std::mutex> fileLock(s_configFileMutex);
+    std::vector<std::filesystem::path> customPathsSnapshot;
+    std::vector<std::filesystem::path> wipPathsSnapshot;
+    {
+        std::lock_guard<std::mutex> pathsLock(s_configPathsMutex);
+        customPathsSnapshot = config.RootCustomLevelPaths;
+        wipPathsSnapshot = config.RootCustomWIPLevelPaths;
+    }
+
     INFO("Saving Config...");
     rapidjson::Document& doc = get_config().config;
     doc.RemoveAllMembers();
@@ -29,7 +59,7 @@ void SaveConfig() {
 
     rapidjson::Value rootCustomLevelPaths;
     rootCustomLevelPaths.SetArray();
-    for (auto& path : config.RootCustomLevelPaths) {
+    for (auto const& path : customPathsSnapshot) {
         auto pathString = path.string();
         rootCustomLevelPaths.PushBack(rapidjson::Value(pathString.c_str(), pathString.length(), allocator), allocator);
     }
@@ -37,7 +67,7 @@ void SaveConfig() {
 
     rapidjson::Value rootCustomWIPLevelPaths;
     rootCustomWIPLevelPaths.SetArray();
-    for (auto& path : config.RootCustomWIPLevelPaths) {
+    for (auto const& path : wipPathsSnapshot) {
         auto pathString = path.string();
         rootCustomWIPLevelPaths.PushBack(rapidjson::Value(pathString.c_str(), pathString.length(), allocator), allocator);
     }
@@ -48,13 +78,14 @@ void SaveConfig() {
 }
 
 #define GET(name) \
-if (auto name##_itr = doc.FindMember(#name); name##_itr != doc.MemberEnd()) {   \
-    config.name = name##_itr->value.Get<decltype(config.name)>();                \
-} else {                                                                        \
-    foundEverything = false;                                                    \
+if (auto name##_itr = doc.FindMember(#name); name##_itr != doc.MemberEnd() && name##_itr->value.IsBool()) { \
+    config.name.store(name##_itr->value.GetBool(), std::memory_order_relaxed);    \
+} else {                                                                          \
+    foundEverything = false;                                                      \
 }
 
 bool LoadConfig() {
+    std::lock_guard<std::mutex> fileLock(s_configFileMutex);
     INFO("Loading Config...");
     bool foundEverything = true;
     rapidjson::Document& doc = get_config().config;
@@ -65,6 +96,7 @@ bool LoadConfig() {
     GET(disableOneSaberOverride);
     GET(dontShowSongloaderWarningAgain);
 
+    std::lock_guard<std::mutex> pathsLock(s_configPathsMutex);
     auto RootCustomLevelPathsItr = doc.FindMember("RootCustomLevelPaths");
     if (RootCustomLevelPathsItr != doc.MemberEnd() && RootCustomLevelPathsItr->value.IsArray()) {
         config.RootCustomLevelPaths.clear();

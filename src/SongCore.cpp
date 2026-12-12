@@ -1,5 +1,6 @@
 #include "SongCore.hpp"
 #include "SongLoader/RuntimeSongLoader.hpp"
+#include "SongLoader/RuntimeSongLoaderInternal.hpp"
 #include "logging.hpp"
 #include "config.hpp"
 
@@ -122,32 +123,63 @@ namespace SongCore::API {
     }
 
     namespace Characteristics {
+        static std::mutex _registeredCharacteristicsMutex;
         static SafePtr<System::Collections::Generic::List_1<GlobalNamespace::BeatmapCharacteristicSO*>> _registeredCharacteristics;
         static UnorderedEventCallback<GlobalNamespace::BeatmapCharacteristicSO*, Characteristics::CharacteristicEventKind> _characteristicsUpdatedEvent;
 
-        ListW<GlobalNamespace::BeatmapCharacteristicSO*> get_registeredCharacteristics() {
+        static ListW<GlobalNamespace::BeatmapCharacteristicSO*> get_registeredCharacteristicsUnlocked() {
             if (_registeredCharacteristics) return _registeredCharacteristics.ptr();
             _registeredCharacteristics = System::Collections::Generic::List_1<GlobalNamespace::BeatmapCharacteristicSO*>::New_ctor();
             return _registeredCharacteristics.ptr();
         }
 
+        static GlobalNamespace::BeatmapCharacteristicSO* FindCharacteristicBySerializedNameUnlocked(std::string_view serializedName) {
+            auto characteristics = get_registeredCharacteristicsUnlocked().ref_to();
+            auto itr = std::find_if(characteristics.begin(), characteristics.end(), [&serializedName](auto x) {
+                return x && x->serializedName == serializedName;
+            });
+            return (itr != characteristics.end()) ? *itr : nullptr;
+        }
+
+        ListW<GlobalNamespace::BeatmapCharacteristicSO*> get_registeredCharacteristics() {
+            std::lock_guard<std::mutex> lock(_registeredCharacteristicsMutex);
+            return get_registeredCharacteristicsUnlocked();
+        }
+
         void RegisterCustomCharacteristic(GlobalNamespace::BeatmapCharacteristicSO* characteristic) {
             characteristic->hideFlags = characteristic->hideFlags | UnityEngine::HideFlags::DontUnloadUnusedAsset;
             auto serializedName = static_cast<std::string>(characteristic->serializedName);
-            if (!GetCharacteristicBySerializedName(serializedName)) {
-                INFO("Registering characteristic with serialized name {}", serializedName);
-                get_registeredCharacteristics()->Add(characteristic);
+            bool added = false;
+            {
+                std::lock_guard<std::mutex> lock(_registeredCharacteristicsMutex);
+                if (!FindCharacteristicBySerializedNameUnlocked(serializedName)) {
+                    INFO("Registering characteristic with serialized name {}", serializedName);
+                    get_registeredCharacteristicsUnlocked()->Add(characteristic);
+                    added = true;
+                }
+            }
+            if (added) {
                 _characteristicsUpdatedEvent.invoke(characteristic, CharacteristicEventKind::Registered);
+                SongLoader::Internal::InvalidateCharacteristicCache();
             } else {
                 WARNING("Characteristic '{}' was registered more than once! not registering again", serializedName);
             }
         }
 
         void UnregisterCustomCharacteristic(GlobalNamespace::BeatmapCharacteristicSO* characteristic) {
-            auto idx = get_registeredCharacteristics()->IndexOf(characteristic);
-            if (idx >= 0) {
-                get_registeredCharacteristics()->RemoveAt(idx);
+            bool removed = false;
+            {
+                std::lock_guard<std::mutex> lock(_registeredCharacteristicsMutex);
+                auto list = get_registeredCharacteristicsUnlocked();
+                auto idx = list->IndexOf(characteristic);
+                if (idx >= 0) {
+                    list->RemoveAt(idx);
+                    removed = true;
+                }
+            }
+            if (removed) {
                 _characteristicsUpdatedEvent.invoke(characteristic, CharacteristicEventKind::Unregistered);
+                SongLoader::Internal::InvalidateCharacteristicCache();
             } else {
                 WARNING("Characteristic '{}' was unregistered more than once! not unregistering again", characteristic->serializedName);
             }
@@ -158,17 +190,25 @@ namespace SongCore::API {
         }
 
         GlobalNamespace::BeatmapCharacteristicSO* GetCharacteristicBySerializedName(std::string_view serializedName) {
-            auto characteristics = GetRegisteredCharacteristics();
-            auto itr = std::find_if(characteristics.begin(), characteristics.end(), [&serializedName](auto x) {
-                return x->serializedName == serializedName;
-            });
-
-            if (itr == characteristics.end()) {
+            std::lock_guard<std::mutex> lock(_registeredCharacteristicsMutex);
+            auto* found = FindCharacteristicBySerializedNameUnlocked(serializedName);
+            if (!found) {
                 DEBUG("Failed to find characteristic with serializedName: {}", serializedName);
                 return nullptr;
-            } else {
-                return *itr;
             }
+            return found;
+        }
+
+        std::vector<GlobalNamespace::BeatmapCharacteristicSO*> SnapshotRegisteredCharacteristicsInternal() {
+            std::lock_guard<std::mutex> lock(_registeredCharacteristicsMutex);
+            auto span = get_registeredCharacteristicsUnlocked().ref_to();
+            return std::vector<GlobalNamespace::BeatmapCharacteristicSO*>(span.begin(), span.end());
+        }
+
+        bool IsCharacteristicRegisteredInternal(GlobalNamespace::BeatmapCharacteristicSO* characteristic) {
+            if (!characteristic) return false;
+            std::lock_guard<std::mutex> lock(_registeredCharacteristicsMutex);
+            return get_registeredCharacteristicsUnlocked()->IndexOf(characteristic) >= 0;
         }
 
         UnorderedEventCallback<GlobalNamespace::BeatmapCharacteristicSO*, Characteristics::CharacteristicEventKind>& GetCharacteristicsUpdatedEvent() {
@@ -202,27 +242,27 @@ namespace SongCore::API {
         static UnorderedEventCallback<> _songDeletedEvent;
 
         std::shared_future<void> RefreshSongs(bool fullRefresh) {
-            auto instance = SongLoader::RuntimeSongLoader::get_instance();
-            if (!instance) return std::future<void>();
-            return instance->RefreshSongs(fullRefresh);
+            auto loaderPin = SongLoader::Internal::GetActiveLoaderPinned();
+            if (!loaderPin || !static_cast<bool>(*loaderPin)) return std::future<void>();
+            return loaderPin->ptr()->RefreshSongs(fullRefresh);
         }
 
         void RefreshLevelPacks() {
-            auto instance = SongLoader::RuntimeSongLoader::get_instance();
-            if (!instance) return;
-            return instance->RefreshLevelPacks();
+            auto loaderPin = SongLoader::Internal::GetActiveLoaderPinned();
+            if (!loaderPin || !static_cast<bool>(*loaderPin)) return;
+            return loaderPin->ptr()->RefreshLevelPacks();
         }
 
         std::future<void> DeleteSong(std::filesystem::path const& levelPath) {
-            auto instance = SongLoader::RuntimeSongLoader::get_instance();
-            if (!instance) return std::future<void>();
-            return instance->DeleteSong(levelPath);
+            auto loaderPin = SongLoader::Internal::GetActiveLoaderPinned();
+            if (!loaderPin || !static_cast<bool>(*loaderPin)) return std::future<void>();
+            return loaderPin->ptr()->DeleteSong(levelPath);
         }
 
         std::future<void> DeleteSong(SongCore::SongLoader::CustomBeatmapLevel* beatmapLevel) {
-            auto instance = SongLoader::RuntimeSongLoader::get_instance();
-            if (!instance) return std::future<void>();
-            return instance->DeleteSong(beatmapLevel);
+            auto loaderPin = SongLoader::Internal::GetActiveLoaderPinned();
+            if (!loaderPin || !static_cast<bool>(*loaderPin)) return std::future<void>();
+            return loaderPin->ptr()->DeleteSong(beatmapLevel);
         }
 
         UnorderedEventCallback<std::span<SongCore::SongLoader::CustomBeatmapLevel* const>>& GetSongsLoadedEvent() {
@@ -250,6 +290,7 @@ namespace SongCore::API {
         }
 
         std::filesystem::path GetPreferredCustomLevelPath() {
+            std::lock_guard<std::mutex> lock(GetConfigPathsMutex());
             if (config.RootCustomLevelPaths.empty()) return "/sdcard/ModData/com.beatgames.beatsaber/Mods/SongCore/CustomLevels";
             return config.RootCustomLevelPaths.front();
         }
@@ -259,6 +300,7 @@ namespace SongCore::API {
         }
 
         std::filesystem::path GetPreferredCustomWIPLevelPath() {
+            std::lock_guard<std::mutex> lock(GetConfigPathsMutex());
             if (config.RootCustomWIPLevelPaths.empty()) return "/sdcard/ModData/com.beatgames.beatsaber/Mods/SongCore/CustomWIPLevels";
             return config.RootCustomWIPLevelPaths.front();
         }
@@ -268,10 +310,17 @@ namespace SongCore::API {
         }
 
         void AddLevelPath(std::filesystem::path const& path, bool wipPath) {
-            auto& targetPaths = wipPath ? config.RootCustomWIPLevelPaths : config.RootCustomLevelPaths;
-            auto itr = std::find(targetPaths.begin(), targetPaths.end(), path);
-            if (itr == targetPaths.end()) {
-                targetPaths.emplace_back(path);
+            bool modified = false;
+            {
+                std::lock_guard<std::mutex> lock(GetConfigPathsMutex());
+                auto& targetPaths = wipPath ? config.RootCustomWIPLevelPaths : config.RootCustomLevelPaths;
+                auto itr = std::find(targetPaths.begin(), targetPaths.end(), path);
+                if (itr == targetPaths.end()) {
+                    targetPaths.emplace_back(path);
+                    modified = true;
+                }
+            }
+            if (modified) {
                 SaveConfig();
             } else {
                 INFO("Path {} was already in the target collection, not adding again", path.string());
@@ -279,10 +328,17 @@ namespace SongCore::API {
         }
 
         void RemoveLevelPath(std::filesystem::path const& path, bool wipPath) {
-            auto& targetPaths = wipPath ? config.RootCustomWIPLevelPaths : config.RootCustomLevelPaths;
-            auto itr = std::find(targetPaths.begin(), targetPaths.end(), path);
-            if (itr != targetPaths.end()) {
-                targetPaths.erase(itr);
+            bool modified = false;
+            {
+                std::lock_guard<std::mutex> lock(GetConfigPathsMutex());
+                auto& targetPaths = wipPath ? config.RootCustomWIPLevelPaths : config.RootCustomLevelPaths;
+                auto itr = std::find(targetPaths.begin(), targetPaths.end(), path);
+                if (itr != targetPaths.end()) {
+                    targetPaths.erase(itr);
+                    modified = true;
+                }
+            }
+            if (modified) {
                 SaveConfig();
             } else {
                 INFO("Path {} wasn't in the target collection, nothing will happen", path.string());
@@ -290,70 +346,70 @@ namespace SongCore::API {
         }
 
         bool AreSongsRefreshing() {
-            auto instance = SongLoader::RuntimeSongLoader::get_instance();
-            if (!instance) return false;
-            return instance->AreSongsRefreshing;
+            auto loaderPin = SongLoader::Internal::GetActiveLoaderPinned();
+            if (!loaderPin || !static_cast<bool>(*loaderPin)) return false;
+            return loaderPin->ptr()->AreSongsRefreshing;
         }
 
         bool AreSongsLoaded() {
-            auto instance = SongLoader::RuntimeSongLoader::get_instance();
-            if (!instance) return false;
-            return instance->AreSongsLoaded;
+            auto loaderPin = SongLoader::Internal::GetActiveLoaderPinned();
+            if (!loaderPin || !static_cast<bool>(*loaderPin)) return false;
+            return loaderPin->ptr()->AreSongsLoaded;
         }
 
         float LoadProgress() {
-            auto instance = SongLoader::RuntimeSongLoader::get_instance();
-            if (!instance) return 0.0f;
-            return instance->Progress;
+            auto loaderPin = SongLoader::Internal::GetActiveLoaderPinned();
+            if (!loaderPin || !static_cast<bool>(*loaderPin)) return 0.0f;
+            return loaderPin->ptr()->Progress;
         }
 
         std::span<SongCore::SongLoader::CustomBeatmapLevel* const> GetAllLevels() {
             static std::array<SongCore::SongLoader::CustomBeatmapLevel*, 0x0> emptyArray;
-            auto instance = SongLoader::RuntimeSongLoader::get_instance();
-            if (!instance) return emptyArray;
-            return instance->AllLevels;
+            auto loaderPin = SongLoader::Internal::GetActiveLoaderPinned();
+            if (!loaderPin || !static_cast<bool>(*loaderPin)) return emptyArray;
+            return loaderPin->ptr()->AllLevels;
         }
 
         SongLoader::CustomLevelPack* GetCustomLevelPack() {
-            auto instance = SongLoader::RuntimeSongLoader::get_instance();
-            if (!instance) return nullptr;
-            return instance->CustomLevelPack;
+            auto loaderPin = SongLoader::Internal::GetActiveLoaderPinned();
+            if (!loaderPin || !static_cast<bool>(*loaderPin)) return nullptr;
+            return loaderPin->ptr()->CustomLevelPack;
         }
 
         SongLoader::CustomLevelPack* GetCustomWIPLevelPack() {
-            auto instance = SongLoader::RuntimeSongLoader::get_instance();
-            if (!instance) return nullptr;
-            return instance->CustomWIPLevelPack;
+            auto loaderPin = SongLoader::Internal::GetActiveLoaderPinned();
+            if (!loaderPin || !static_cast<bool>(*loaderPin)) return nullptr;
+            return loaderPin->ptr()->CustomWIPLevelPack;
         }
 
         SongLoader::CustomBeatmapLevelsRepository* GetCustomBeatmapLevelsRepository() {
-            auto instance = SongLoader::RuntimeSongLoader::get_instance();
-            if (!instance) return nullptr;
-            return instance->CustomBeatmapLevelsRepository;
+            auto loaderPin = SongLoader::Internal::GetActiveLoaderPinned();
+            if (!loaderPin || !static_cast<bool>(*loaderPin)) return nullptr;
+            return loaderPin->ptr()->CustomBeatmapLevelsRepository;
         }
 
         SongCore::SongLoader::CustomBeatmapLevel* GetLevelByPath(std::filesystem::path const& levelPath) {
-            auto instance = SongLoader::RuntimeSongLoader::get_instance();
-            if (!instance) return nullptr;
-            return instance->GetLevelByPath(levelPath);
+            auto loaderPin = SongLoader::Internal::GetActiveLoaderPinned();
+            if (!loaderPin || !static_cast<bool>(*loaderPin)) return nullptr;
+            return loaderPin->ptr()->GetLevelByPath(levelPath);
         }
 
         SongCore::SongLoader::CustomBeatmapLevel* GetLevelByLevelID(std::string_view levelID) {
-            auto instance = SongLoader::RuntimeSongLoader::get_instance();
-            if (!instance) return nullptr;
-            return instance->GetLevelByLevelID(levelID);
+            auto loaderPin = SongLoader::Internal::GetActiveLoaderPinned();
+            if (!loaderPin || !static_cast<bool>(*loaderPin)) return nullptr;
+            return loaderPin->ptr()->GetLevelByLevelID(levelID);
         }
 
         SongCore::SongLoader::CustomBeatmapLevel* GetLevelByHash(std::string_view hash) {
-            auto instance = SongLoader::RuntimeSongLoader::get_instance();
-            if (!instance) return nullptr;
-            return instance->GetLevelByHash(hash);
+            auto loaderPin = SongLoader::Internal::GetActiveLoaderPinned();
+            if (!loaderPin || !static_cast<bool>(*loaderPin)) return nullptr;
+            return loaderPin->ptr()->GetLevelByHash(hash);
         }
 
         SongCore::SongLoader::CustomBeatmapLevel* GetLevelByFunction(std::function<bool(SongCore::SongLoader::CustomBeatmapLevel*)> searchFunction) {
-            auto instance = SongLoader::RuntimeSongLoader::get_instance();
-            if (!instance) return nullptr;
-            return instance->GetLevelByFunction(searchFunction);
+            auto loaderPin = SongLoader::Internal::GetActiveLoaderPinned();
+            if (!loaderPin || !static_cast<bool>(*loaderPin)) return nullptr;
+            return loaderPin->ptr()->GetLevelByFunction(searchFunction);
         }
     }
 
@@ -362,5 +418,19 @@ namespace SongCore::API {
         UnorderedEventCallback<LevelWasSelectedEventArgs const&>& GetLevelWasSelectedEvent() {
             return _levelWasSelectedEvent;
         }
+    }
+}
+
+namespace SongCore::SongLoader::Internal {
+    std::vector<GlobalNamespace::BeatmapCharacteristicSO*> SnapshotRegisteredCharacteristics() {
+        return SongCore::API::Characteristics::SnapshotRegisteredCharacteristicsInternal();
+    }
+
+    bool IsCharacteristicRegistered(GlobalNamespace::BeatmapCharacteristicSO* characteristic) {
+        return SongCore::API::Characteristics::IsCharacteristicRegisteredInternal(characteristic);
+    }
+
+    GlobalNamespace::BeatmapCharacteristicSO* GetRegisteredCharacteristicBySerializedName(std::string_view serializedName) {
+        return SongCore::API::Characteristics::GetCharacteristicBySerializedName(serializedName);
     }
 }

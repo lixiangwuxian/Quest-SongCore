@@ -35,6 +35,7 @@ DECLARE_CLASS_CODEGEN_INTERFACES(SongCore::UI, PlayButtonsUpdater, System::Objec
     private:
         void SongsWillRefresh();
         void SongsLoaded(std::span<SongLoader::CustomBeatmapLevel* const> levels);
+        void RefreshAborted();
         void LevelWasSelected(LevelSelect::LevelWasSelectedEventArgs const& eventArgs);
 
         bool IsPlayerAllowedToStart();

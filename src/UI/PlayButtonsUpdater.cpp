@@ -2,6 +2,7 @@
 #include "CustomJSONData.hpp"
 #include "LevelSelect.hpp"
 #include "SongLoader/RuntimeSongLoader.hpp"
+#include "SongLoader/RuntimeSongLoaderInternal.hpp"
 #include "logging.hpp"
 #include "hooking.hpp"
 
@@ -27,10 +28,13 @@ namespace SongCore::UI {
         _practiceButton = _levelDetailViewController->_standardLevelDetailView->practiceButton;
 
         _anyDisablingModInfos = !_playButtonInteractable->PlayButtonDisablingModInfos.empty();
-        _isRefreshing = _runtimeSongLoader->AreSongsRefreshing;
+        // Query main-thread synchronized refresh UI busy state (clears when SongsLoaded or
+        // InternalRefreshAborted fires, NOT after background cache persistence completes).
+        _isRefreshing = SongLoader::Internal::IsRefreshUiBusy();
 
         _runtimeSongLoader->SongsWillRefresh += {&PlayButtonsUpdater::SongsWillRefresh, this};
         _runtimeSongLoader->SongsLoaded += {&PlayButtonsUpdater::SongsLoaded, this};
+        SongLoader::Internal::GetInternalRefreshAbortedEvent() += {&PlayButtonsUpdater::RefreshAborted, this};
         _playButtonInteractable->PlayButtonDisablingModsChanged += {&PlayButtonsUpdater::HandleDisablingModInfosChanged, this};
         _levelSelect->LevelWasSelected += {&PlayButtonsUpdater::LevelWasSelected, this};
 
@@ -38,8 +42,9 @@ namespace SongCore::UI {
     }
 
     void PlayButtonsUpdater::Dispose() {
-        _runtimeSongLoader->SongsWillRefresh += {&PlayButtonsUpdater::SongsWillRefresh, this};
-        _runtimeSongLoader->SongsLoaded += {&PlayButtonsUpdater::SongsLoaded, this};
+        _runtimeSongLoader->SongsWillRefresh -= {&PlayButtonsUpdater::SongsWillRefresh, this};
+        _runtimeSongLoader->SongsLoaded -= {&PlayButtonsUpdater::SongsLoaded, this};
+        SongLoader::Internal::GetInternalRefreshAbortedEvent() -= {&PlayButtonsUpdater::RefreshAborted, this};
         _playButtonInteractable->PlayButtonDisablingModsChanged -= {&PlayButtonsUpdater::HandleDisablingModInfosChanged, this};
         _levelSelect->LevelWasSelected -= {&PlayButtonsUpdater::LevelWasSelected, this};
 
@@ -74,6 +79,11 @@ namespace SongCore::UI {
     }
 
     void PlayButtonsUpdater::SongsLoaded(std::span<SongLoader::CustomBeatmapLevel* const> levels) {
+        _isRefreshing = false;
+        UpdatePlayButtonsState();
+    }
+
+    void PlayButtonsUpdater::RefreshAborted() {
         _isRefreshing = false;
         UpdatePlayButtonsState();
     }

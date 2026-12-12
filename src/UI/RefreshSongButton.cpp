@@ -8,7 +8,8 @@ namespace SongCore::UI {
         _runtimeSongLoader = runtimeSongLoader;
         _menuButton = BSML::MenuButton::Make_new("Refresh Songs", "Refresh your loaded songs", [this](){
             if (!_runtimeSongLoader->AreSongsRefreshing) {
-                _runtimeSongLoader->RefreshSongs(false);
+                // Full refresh re-verifies existing songs on disk (catching in-place edits).
+                _runtimeSongLoader->RefreshSongs(true);
             }
         });
     }

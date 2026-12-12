@@ -81,6 +81,7 @@ DECLARE_CLASS_CODEGEN_INTERFACES(SongCore::UI, ProgressBar, System::Object, Zenj
 
     void RuntimeSongLoaderOnSongRefresh();
     void RuntimeSongLoaderOnSongLoaded(std::span<SongLoader::CustomBeatmapLevel* const> customLevels);
+    void RuntimeSongLoaderOnRefreshAborted();
     void ShowCanvasForSeconds(float time);
     void HideCanvas();
     void UpdateLoadingBarColor();
