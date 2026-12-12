@@ -129,26 +129,96 @@ jobs:
 
     - name: Verify release artifacts (0 CryptoPP, sxtw patch, qmod contents)
       run: |
-        set -euo pipefail
-        LLVM_BIN="$(dirname "$(find "${ANDROID_NDK_HOME:-$HOME}" /usr/local/lib/android/sdk/ndk -name llvm-nm -type f 2>/dev/null | head -n 1)")"
-        echo "Using LLVM tools from: ${LLVM_BIN}"
+        python3 - "${{ env.qmod_name }}.qmod" "./build/${{ steps.libname.outputs.NAME }}" "./build/debug_${{ steps.libname.outputs.NAME }}" "${{ steps.version.outputs.VERSION }}" <<'PY'
+        import hashlib, json, os, re, shutil, subprocess, sys, zipfile
 
-        CRYPTOPP_SYMS="$("${LLVM_BIN}/llvm-nm" -D "./build/${{ steps.libname.outputs.NAME }}" | grep -c "CryptoPP" || true)"
-        echo "CryptoPP dynamic symbols: ${CRYPTOPP_SYMS}"
-        test "${CRYPTOPP_SYMS}" -eq 0
+        qmod_path, so_path, debug_so_path, expected_ver = sys.argv[1:5]
 
-        # Verify And64InlineHook was compiled with sign-extending sxtw (no unsigned add-uxtw +4GB bug)
-        "${LLVM_BIN}/llvm-objdump" -d "./build/debug_${{ steps.libname.outputs.NAME }}" > /tmp/full_disasm.txt
-        awk '/<.*(A64HookFunctionV|__fix_loadlit|__fix_pcreladdr)/{flag=1} flag{print} /^$/{flag=0}' /tmp/full_disasm.txt > /tmp/a64hook_disasm.txt
-        grep -E "sxtw|uxtw" /tmp/a64hook_disasm.txt || true
-        if grep -Eq "add[[:space:]]+x[0-9]+,[[:space:]]*x[0-9]+,[[:space:]]*w[0-9]+,[[:space:]]*uxtw" /tmp/a64hook_disasm.txt; then
-          echo "ERROR: Found unsigned add-uxtw in And64InlineHook!"
-          exit 1
-        fi
+        def find_tool(name):
+            found = shutil.which(name)
+            if found:
+                return found
+            ndk_txt = None
+            if os.path.isfile("ndkpath.txt"):
+                with open("ndkpath.txt", "r", encoding="utf-8") as f:
+                    ndk_txt = f.read().strip()
+            roots = [
+                ndk_txt,
+                os.environ.get("ANDROID_NDK_HOME"),
+                os.environ.get("ANDROID_NDK_LATEST_HOME"),
+                "/usr/local/lib/android/sdk/ndk",
+                os.path.expanduser("~/.qpm"),
+                os.path.expanduser("~/.config"),
+                os.path.expanduser("~"),
+            ]
+            seen = set()
+            for root in roots:
+                if not root or not os.path.isdir(root):
+                    continue
+                real_root = os.path.realpath(root)
+                if real_root in seen:
+                    continue
+                seen.add(real_root)
+                for dirpath, _, filenames in os.walk(root):
+                    if name in filenames:
+                        cand = os.path.join(dirpath, name)
+                        if os.access(cand, os.X_OK):
+                            return cand
+            raise RuntimeError(f"Could not locate {name} in NDK")
 
-        python3 - "${{ env.qmod_name }}.qmod" "./build/${{ steps.libname.outputs.NAME }}" <<'PY'
-        import hashlib, json, sys, zipfile
-        qmod_path, so_path = sys.argv[1], sys.argv[2]
+        llvm_nm = find_tool("llvm-nm")
+        llvm_objdump = find_tool("llvm-objdump")
+        print(f"Using llvm-nm: {llvm_nm}")
+        print(f"Using llvm-objdump: {llvm_objdump}")
+
+        # 1. Verify 0 CryptoPP dynamic symbols
+        nm_out = subprocess.check_output([llvm_nm, "-D", so_path], text=True, errors="replace")
+        cryptopp_syms = [ln for ln in nm_out.splitlines() if "CryptoPP" in ln]
+        print(f"CryptoPP dynamic symbols: {len(cryptopp_syms)}")
+        assert len(cryptopp_syms) == 0, f"Unexpected CryptoPP symbols: {cryptopp_syms[:5]}"
+
+        # 2. Verify And64InlineHook has no unshifted unsigned add-uxtw (+4GB SIGSEGV bug)
+        #    Note: shifted `add xD, xN, wM, uxtw #2` (e.g. inpp + count * 4) is legitimate.
+        fn_header_re = re.compile(r"<.*(?:A64HookFunctionV|__fix_loadlit|__fix_pcreladdr)")
+        bad_uxtw_re = re.compile(r"\badd\s+x\d+,\s*x\d+,\s*w\d+,\s*uxtw(?:\s*(?://.*)?)?$")
+        good_sxtw_re = re.compile(r"\badd\s+x\d+,\s*x\d+,\s*w\d+,\s*sxtw(?:\s*(?://.*)?)?$")
+        sbfx_x_re = re.compile(r"\bsbf(?:x|iz)\s+x\d+,")
+
+        a64_lines = []
+        in_fn = False
+        proc = subprocess.Popen(
+            [llvm_objdump, "-d", debug_so_path],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            errors="replace",
+        )
+        assert proc.stdout is not None
+        for ln in proc.stdout:
+            s = ln.rstrip("\r\n")
+            if fn_header_re.search(s):
+                in_fn = True
+            elif in_fn and not s.strip():
+                in_fn = False
+            if in_fn:
+                a64_lines.append(s)
+        _, stderr_txt = proc.communicate()
+        assert proc.returncode == 0, f"llvm-objdump failed ({proc.returncode}): {stderr_txt}"
+        assert a64_lines, "Failed to locate A64HookFunctionV/__fix_loadlit/__fix_pcreladdr in disassembly"
+
+        ext_lines = [ln for ln in a64_lines if "sxtw" in ln or "uxtw" in ln]
+        print("And64InlineHook sxtw/uxtw instructions:")
+        for ln in ext_lines:
+            print(" ", ln)
+
+        bad_uxtw = [ln for ln in a64_lines if bad_uxtw_re.search(ln)]
+        good_sxtw = [ln for ln in a64_lines if good_sxtw_re.search(ln)]
+        sbfx_x = [ln for ln in a64_lines if sbfx_x_re.search(ln)]
+        print(f"Summary: unshifted_uxtw={len(bad_uxtw)}, unshifted_sxtw={len(good_sxtw)}, sbfx_x={len(sbfx_x)}")
+        assert not bad_uxtw, f"Found unshifted unsigned add-uxtw (+4GB bug): {bad_uxtw}"
+        assert (len(good_sxtw) + len(sbfx_x)) >= 2, "Expected signed sign-extension in And64InlineHook"
+
+        # 3. Verify SongCore.qmod contents and byte-for-byte .so match
         with zipfile.ZipFile(qmod_path, "r") as z:
             names = z.namelist()
             print("QMOD entries:", names)
@@ -156,16 +226,36 @@ jobs:
             assert "libsongcore.so" in names, "Missing libsongcore.so"
             manifest = json.loads(z.read("mod.json").decode("utf-8"))
             print("QMOD mod.json:", json.dumps(manifest, indent=2))
+            if expected_ver:
+                assert manifest.get("version") == expected_ver, (
+                    f"QMOD version mismatch: {manifest.get('version')} != {expected_ver}"
+                )
             qmod_so_sha = hashlib.sha256(z.read("libsongcore.so")).hexdigest()
-        with open(so_path, "rb") as f:
-            disk_so_sha = hashlib.sha256(f.read()).hexdigest()
+
+        def sha256_file(p):
+            h = hashlib.sha256()
+            with open(p, "rb") as f:
+                for chunk in iter(lambda: f.read(1 << 20), b""):
+                    h.update(chunk)
+            return h.hexdigest()
+
+        disk_so_sha = sha256_file(so_path)
         assert qmod_so_sha == disk_so_sha, f"QMOD so mismatch: {qmod_so_sha} != {disk_so_sha}"
         print("Verified SongCore.qmod libsongcore.so SHA256:", qmod_so_sha)
-        PY
 
-        sha256sum "./${{ env.qmod_name }}.qmod" "./build/${{ steps.libname.outputs.NAME }}" "./build/debug_${{ steps.libname.outputs.NAME }}" \
-          | sed 's|\./build/||; s|\./||' > ./SHA256SUMS.txt
-        cat ./SHA256SUMS.txt
+        # 4. Generate SHA256SUMS.txt
+        entries = [
+            (os.path.basename(qmod_path), sha256_file(qmod_path)),
+            (os.path.basename(so_path), disk_so_sha),
+            (os.path.basename(debug_so_path), sha256_file(debug_so_path)),
+        ]
+        with open("SHA256SUMS.txt", "w", encoding="utf-8", newline="\n") as f:
+            for name, digest in entries:
+                f.write(f"{digest}  {name}\n")
+        print("Generated SHA256SUMS.txt:")
+        for name, digest in entries:
+            print(f"  {digest}  {name}")
+        PY
 
     - name: Upload non-debug artifact
       uses: actions/upload-artifact@v4
